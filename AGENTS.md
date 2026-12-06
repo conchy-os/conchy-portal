@@ -9,7 +9,7 @@ Instructions for AI coding agents working in `conchy-portal`.
 - **One utility = one task**: `xdg-desktop-portal-conchy` is a small headless D-Bus portal router; UI dialogs live in existing warm Conchy processes (`conchy-files`, `conchy-shell`), and screen/capture primitives live in `conchy-wm` / `conchy-shot`.
 - **Target OS priority**: Void Linux (`glibc` / `runit` / `xbps`) first, Arch Linux second.
 - **Git workflow**: single long-lived branch `main`; work on short PR branches and delete them after merge.
-- **Roadmap workflow**: keep progress synchronized with `../conchy-os/ROADMAP.md` and `../conchy-os/roadmap.json` when executing roadmap tasks (do not modify sibling repositories unless explicitly tasked to update the roadmap).
+- **Roadmap workflow**: keep progress synchronized with `../conchy-os/ROADMAP.md` and `../conchy-os/roadmap.json` when executing roadmap tasks, and follow [`../conchy-os/.agents/skills/conchy-dev/SKILL.md`](../conchy-os/.agents/skills/conchy-dev/SKILL.md) (do not modify sibling repositories unless explicitly tasked to update the roadmap).
 - **Mandatory Rust verification** after every code change:
   ```sh
   cargo fmt --all -- --check
