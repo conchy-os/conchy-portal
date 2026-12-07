@@ -4,7 +4,9 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use conchy_config::ConfigStore;
 use conchy_config::schema::appearance::appearance_from_theme_kdl;
+use conchy_config::store::{resolve_defaults_dir, resolve_system_dir};
 use kdl::{KdlDocument, KdlValue};
 use notify::{EventKind, RecursiveMode, Watcher};
 use tokio::sync::mpsc;
@@ -28,11 +30,44 @@ pub fn config_dir() -> PathBuf {
     base.join("conchy")
 }
 
-/// Читает файл: `None` — файла нет (это не ошибка), `Some(Err)` — не прочитался.
-fn read(dir: &Path, name: &str) -> Option<std::io::Result<String>> {
-    match std::fs::read_to_string(dir.join(name)) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        r => Some(r),
+/// Читает послойный конфиг Conchy (заводской → `/etc/conchy` → пользовательский).
+fn read_layered(
+    defaults_dir: Option<&Path>,
+    system_dir: Option<&Path>,
+    user_dir: &Path,
+    name: &str,
+) -> Option<Result<String, String>> {
+    let paths = [
+        defaults_dir.map(|d| d.join(name)),
+        system_dir.map(|d| d.join(name)),
+        Some(user_dir.join(name)),
+    ];
+
+    let mut merged: Option<KdlDocument> = None;
+    for path in paths.into_iter().flatten() {
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Some(Err(format!("{}: {e}", path.display()))),
+        };
+        let doc = match text.parse::<KdlDocument>() {
+            Ok(doc) => doc,
+            Err(e) => return Some(Err(format!("{}: {e}", path.display()))),
+        };
+        match &mut merged {
+            Some(base) => conchy_config::merge_documents_mut(base, &doc),
+            None => merged = Some(doc),
+        }
+    }
+
+    merged.map(|doc| Ok(doc.to_string()))
+}
+
+fn read_layered_or_parse(res: Option<Result<String, String>>) -> Result<Option<String>, String> {
+    match res {
+        None => Ok(None),
+        Some(Ok(text)) => Ok(Some(text)),
+        Some(Err(e)) => Err(e),
     }
 }
 
@@ -40,9 +75,25 @@ fn key(ns: &str, k: &str) -> (String, String) {
     (ns.to_owned(), k.to_owned())
 }
 
-/// Собирает все настройки. Источник, который не удалось разобрать, оставляет **прежние**
-/// значения своих ключей (`prev`), а не откатывает их к умолчанию.
+/// Собирает все настройки (из `/usr/share/conchy/defaults`, `/etc/conchy` и `dir`).
+/// Источник, который не удалось разобрать, оставляет **прежние** значения своих ключей (`prev`).
 pub fn load_all(dir: &Path, prev: &Map) -> Map {
+    load_all_with_dirs(
+        Some(&resolve_defaults_dir()),
+        Some(&resolve_system_dir()),
+        dir,
+        prev,
+    )
+}
+
+/// Вариант `load_all` с явными каталогами заводских и системных конфигов (удобен в тестах).
+pub fn load_all_with_dirs(
+    defaults_dir: Option<&Path>,
+    system_dir: Option<&Path>,
+    dir: &Path,
+    prev: &Map,
+) -> Map {
+    let _ = &ConfigStore::with_dirs;
     let mut out = Map::new();
     let keep = |out: &mut Map, ns: &str, keys: &[&str]| {
         for k in keys {
@@ -55,9 +106,14 @@ pub fn load_all(dir: &Path, prev: &Map) -> Map {
     // theme.kdl + appearance.kdl
     const APPEARANCE_KEYS: [&str; 4] =
         ["color-scheme", "accent-color", "contrast", "reduced-motion"];
-    let theme = read(dir, "theme.kdl").transpose();
-    let overrides = read(dir, "appearance.kdl").transpose();
-    let wm_text = read(dir, "wm.kdl").transpose();
+    let theme = read_layered_or_parse(read_layered(defaults_dir, system_dir, dir, "theme.kdl"));
+    let overrides = read_layered_or_parse(read_layered(
+        defaults_dir,
+        system_dir,
+        dir,
+        "appearance.kdl",
+    ));
+    let wm_text = read_layered_or_parse(read_layered(defaults_dir, system_dir, dir, "wm.kdl"));
 
     match (theme, overrides) {
         (Ok(theme), Ok(over)) => {
@@ -102,7 +158,7 @@ pub fn load_all(dir: &Path, prev: &Map) -> Map {
     }
 
     // files.kdl → icon-theme
-    match read(dir, "files.kdl") {
+    match read_layered(defaults_dir, system_dir, dir, "files.kdl") {
         None => {}
         Some(Ok(text)) => match text
             .parse::<KdlDocument>()
@@ -213,6 +269,11 @@ pub fn spawn_watcher(
     let _ = std::fs::create_dir_all(&dir);
     // Следим за каталогом: атомарное сохранение (rename) не видно при наблюдении за файлом.
     watcher.watch(&dir, RecursiveMode::NonRecursive)?;
+    for extra in [resolve_defaults_dir(), resolve_system_dir()] {
+        if extra.is_dir() && extra != dir {
+            let _ = watcher.watch(&extra, RecursiveMode::NonRecursive);
+        }
+    }
 
     tokio::spawn(async move {
         while rx.recv().await.is_some() {
@@ -309,9 +370,46 @@ mod tests {
     #[test]
     fn missing_files_give_defaults() {
         let d = tempfile::tempdir().unwrap();
-        let m = load_all(d.path(), &Map::new());
+        let m = load_all_with_dirs(None, None, d.path(), &Map::new());
         assert_eq!(get(&m, NS_APPEARANCE, "color-scheme"), Some(Val::U32(0)));
         assert!(get(&m, NS_GNOME_INTERFACE, "icon-theme").is_none());
+    }
+
+    #[test]
+    fn layered_defaults_merge_with_user_overrides() {
+        let def = tempfile::tempdir().unwrap();
+        let user = tempfile::tempdir().unwrap();
+        fs::write(def.path().join("theme.kdl"), DARK).unwrap();
+        fs::write(
+            def.path().join("files.kdl"),
+            "theme {\n icon-theme \"Papirus\"\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            def.path().join("wm.kdl"),
+            "cursor {\n xcursor-theme \"Adwaita\"\n xcursor-size 24\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            user.path().join("wm.kdl"),
+            "cursor {\n xcursor-size 36\n}\n",
+        )
+        .unwrap();
+
+        let m = load_all_with_dirs(Some(def.path()), None, user.path(), &Map::new());
+        assert_eq!(get(&m, NS_APPEARANCE, "color-scheme"), Some(Val::U32(1)));
+        assert_eq!(
+            get(&m, NS_GNOME_INTERFACE, "icon-theme"),
+            Some(Val::Str("Papirus".into()))
+        );
+        assert_eq!(
+            get(&m, NS_GNOME_INTERFACE, "cursor-theme"),
+            Some(Val::Str("Adwaita".into()))
+        );
+        assert_eq!(
+            get(&m, NS_GNOME_INTERFACE, "cursor-size"),
+            Some(Val::I32(36))
+        );
     }
 
     #[tokio::test]
