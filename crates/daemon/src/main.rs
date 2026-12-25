@@ -98,6 +98,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::select! {
         _ = term.recv() => info!("SIGTERM"),
         _ = int.recv() => info!("SIGINT"),
+        _ = conn.closed() => info!("Соединение с D-Bus закрыто"),
     }
     drop(conn);
     Ok(())
